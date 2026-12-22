@@ -420,12 +420,23 @@ def generate_staff_secret():
     return token[:24]
 
 
-def register_staff_member(user_id, secret, staff_id=None):
+class StaffAccountExists(ValueError):
+    """The member already has a secret: only a rotation or an owner reset may replace it."""
+
+
+def register_staff_member(user_id, secret, staff_id=None, *, rotate=False):
+    """Create a staff account, or replace its secret when ``rotate`` is set.
+
+    ``rotate`` must only be used once the caller has checked an active session. Otherwise a
+    stolen Discord account could ask for a new secret and pass the second factor.
+    """
     member_id = str(user_id)
     normalized_staff_id = str(staff_id if staff_id is not None else user_id).strip()
     if not normalized_staff_id or len(normalized_staff_id) > 64:
         raise ValueError("Staff ID invalide")
     existing_record = staff_security_state.get("members", {}).get(member_id)
+    if existing_record and existing_record.get("secret_hash") and not rotate:
+        raise StaffAccountExists("Compte staff déjà créé")
     if existing_record and str(existing_record.get("staff_id", member_id)) != normalized_staff_id:
         raise ValueError("Staff ID existant non modifiable")
     existing_owner, _ = _find_staff_account(normalized_staff_id)
@@ -444,6 +455,16 @@ def register_staff_member(user_id, secret, staff_id=None):
     record.pop("lock_until", None)
     save_staff_security_state()
     return record
+
+
+def reset_staff_member(user_id):
+    """Delete a member's account and session (lost secret). Return False when there is none."""
+    member_id = str(user_id)
+    if staff_security_state.get("members", {}).pop(member_id, None) is None:
+        return False
+    staff_security_state.setdefault("login_attempts", {}).pop(member_id, None)
+    save_staff_security_state()
+    return True
 
 
 def _verify_secret_hash(record, secret):
@@ -2034,6 +2055,14 @@ async def staff_generate_slash(interaction: discord.Interaction, staff_id: str):
     secret = generate_staff_secret()
     try:
         register_staff_member(interaction.user.id, secret, staff_id=staff_id)
+    except StaffAccountExists:
+        log_staff_security_event("staff_secret_generate", interaction.user.id, "denied", "account_exists", command="staff generate", success=False)
+        await interaction.response.send_message(
+            "ℹ️ Vous avez déjà un compte staff. Pour changer de secret, utilisez `/staff regenerate` avec une session active. "
+            "Secret perdu : demandez `/staff reset` au propriétaire du bot.",
+            ephemeral=True,
+        )
+        return
     except ValueError:
         await interaction.response.send_message("❌ Staff ID déjà lié à un autre compte ou invalide.", ephemeral=True)
         return
@@ -2111,7 +2140,7 @@ async def staff_regenerate_slash(interaction: discord.Interaction, staff_id: str
         return
     secret = generate_staff_secret()
     try:
-        register_staff_member(interaction.user.id, secret, staff_id=staff_id)
+        register_staff_member(interaction.user.id, secret, staff_id=staff_id, rotate=True)
     except ValueError:
         await interaction.response.send_message("❌ Staff ID déjà lié à un autre compte ou invalide.", ephemeral=True)
         return
@@ -2125,6 +2154,29 @@ async def staff_regenerate_slash(interaction: discord.Interaction, staff_id: str
         f"```{secret}```",
         ephemeral=True,
     )
+
+
+@staff_group.command(name="reset", description="Supprime le compte staff d’un membre qui a perdu son secret (owner uniquement).")
+@app_commands.describe(member="Membre dont le compte staff doit être supprimé")
+async def staff_reset_slash(interaction: discord.Interaction, member: discord.User):
+    if str(interaction.user.id) != str(BOT_OWNER_ID):
+        log_staff_security_event("staff_reset", interaction.user.id, "denied", "owner_only", command="staff reset", target_id=member.id, success=False)
+        await interaction.response.send_message("⛔ Seul le propriétaire peut réinitialiser un compte staff.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    if not reset_staff_member(member.id):
+        await interaction.followup.send("ℹ️ Ce membre n’a pas de compte staff.", ephemeral=True)
+        return
+    task = _staff_session_tasks.pop(str(member.id), None)
+    if task and not task.done():
+        task.cancel()
+    log_staff_security_event("staff_reset", interaction.user.id, "success", "account_deleted", command="staff reset", target_id=member.id, success=True)
+    hidden = await sync_staff_channel_visibility_for_user(member.id, visible=False)
+    text = (f"♻️ Compte staff de {member.mention} supprimé. "
+            "Vérifiez son identité avant qu’il relance `/staff generate`.")
+    if not hidden:
+        text += "\n⚠️ Un salon staff n’a pas pu être caché : vérifiez les permissions du bot."
+    await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @staff_group.command(name="role", description="Configure le niveau Staff/Admin/Critical d’un rôle (owner uniquement).")
